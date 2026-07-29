@@ -205,8 +205,8 @@ class ViuOTTIE(InfoExtractor):
             'episode_number': 1,
             'duration': 4831,
             'episode': 'ตอนที่ 1',
-            'series': 'Reborn Rich',
-            'thumbnail': 'https://d2anahhhmp1ffz.cloudfront.net/1147412452/fafa3206f8cb971b021285147ac216be70d6761f',
+            'series': 'Reborn Rich กลับชาติ ฆาตแค้น',
+            'thumbnail': r're:https://.*\.(?:cloudfront\.net|viu\.com)/1147412452/fafa3206f8cb971b021285147ac216be70d6761f',
         },
         'params': {
             'skip_download': 'm3u8 download',
@@ -214,10 +214,10 @@ class ViuOTTIE(InfoExtractor):
         },
     }, {
         'url': 'https://www.viu.com/ott/th/th/vod/463125/Reborn-Rich',
-        'playlist_count': 14,
+        'playlist_count': 16,
         'info_dict': {
             'id': '25501',
-            'title': 'Reborn Rich',
+            'title': 'Reborn Rich กลับชาติ ฆาตแค้น',
             'description': 'md5:398bd25efb4c77af2cdc5271064af80e',
         },
         'params': {
@@ -311,7 +311,7 @@ class ViuOTTIE(InfoExtractor):
             query['area_id'] = area_id
 
         product_data = self._download_json(
-            f'http://www.viu.com/ott/{country_code}/index.php', video_id,
+            f'https://www.viu.com/ott/{country_code}/index.php', video_id,
             'Downloading video info', query=query)['data']
 
         video_data = product_data.get('current_product')
@@ -329,19 +329,32 @@ class ViuOTTIE(InfoExtractor):
                     if not item_id:
                         continue
                     entries.append(self.url_result(
-                        smuggle_url(f'http://www.viu.com/ott/{country_code}/{lang_code}/vod/{item_id}/',
+                        smuggle_url(f'https://www.viu.com/ott/{country_code}/{lang_code}/vod/{item_id}/',
                                     {'force_noplaylist': True}),
                         ViuOTTIE, str(item_id), entry.get('synopsis', '').strip()))
 
                 return self.playlist_result(entries, series_id, series.get('name'), series.get('description'))
 
-        duration_limit = False
+        cookies = self._get_cookies('https://www.viu.com/')
+        token_cookie = getattr(cookies.get('token') or cookies.get('authToken'), 'value', None)
+        identity_cookie = getattr(cookies.get('authIdentity'), 'value', None)
+
+        if token_cookie:
+            self._auth_codes[country_code] = token_cookie
+        if identity_cookie:
+            self._user_token = identity_cookie
+
+        if not self._auth_codes.get(country_code):
+            self._auth_codes[country_code] = self._get_token(country_code, video_id)
+
         query = {
             'ccs_product_id': video_data['ccs_product_id'],
             'language_flag_id': self._LANGUAGE_FLAG.get(lang_code.lower()) or '3',
         }
 
         def download_playback():
+            if self._user_token:
+                query['identity'] = self._user_token
             stream_data = self._download_json(
                 'https://api-gateway-global.viu.com/api/playback/distribute',
                 video_id=video_id, query=query, fatal=False, note='Downloading stream info',
@@ -352,42 +365,23 @@ class ViuOTTIE(InfoExtractor):
                 })
             return self._detect_error(stream_data).get('stream')
 
-        if not self._auth_codes.get(country_code):
-            self._auth_codes[country_code] = self._get_token(country_code, video_id)
-
         stream_data = None
         try:
             stream_data = download_playback()
         except (ExtractorError, KeyError):
-            token = self._login(country_code, video_id)
-            if token is not None:
-                query['identity'] = token
-            else:
-                # The content is Preview or for VIP only.
-                # We can try to bypass the duration which is limited to 3mins only
-                duration_limit, query['duration'] = True, '180'
-            try:
-                stream_data = download_playback()
-            except (ExtractorError, KeyError):
-                if token is not None:
-                    raise
-                self.raise_login_required(method='password')
+            if self._login(country_code, video_id):
+                try:
+                    stream_data = download_playback()
+                except (ExtractorError, KeyError):
+                    pass
+            if not stream_data:
+                self.raise_login_required('This content is for VIP users only')
         if not stream_data:
             raise ExtractorError('Cannot get stream info', expected=True)
 
         formats = []
         for vid_format, stream_url in (stream_data.get('url') or {}).items():
             height = int(self._search_regex(r's(\d+)p', vid_format, 'height', default=None))
-
-            # bypass preview duration limit
-            if duration_limit:
-                old_stream_url = urllib.parse.urlparse(stream_url)
-                query = dict(urllib.parse.parse_qsl(old_stream_url.query, keep_blank_values=True))
-                query.update({
-                    'duration': video_data.get('time_duration') or '9999999',
-                    'duration_start': '0',
-                })
-                stream_url = old_stream_url._replace(query=urllib.parse.urlencode(query)).geturl()
 
             formats.append({
                 'format_id': vid_format,
@@ -399,12 +393,12 @@ class ViuOTTIE(InfoExtractor):
 
         subtitles = {}
         for sub in video_data.get('subtitle') or []:
-            lang = sub.get('name') or 'und'
+            lang = sub.get('code') or sub.get('iso_code') or sub.get('name') or 'und'
             if sub.get('url'):
                 subtitles.setdefault(lang, []).append({
                     'url': sub['url'],
                     'ext': 'srt',
-                    'name': f'Spoken text for {lang}',
+                    'name': sub.get('name') or f'Spoken text for {lang}',
                 })
             if sub.get('second_subtitle_url'):
                 subtitles.setdefault(f'{lang}_ost', []).append({
@@ -413,12 +407,22 @@ class ViuOTTIE(InfoExtractor):
                     'name': f'On-screen text for {lang}',
                 })
 
+        series_name = try_get(product_data, lambda x: x['series']['name'])
+        series, season_number = None, None
+        if series_name:
+            m = re.search(r'^(.*?)\s+(?:Season\s+)?(\d+)$', series_name, re.IGNORECASE)
+            if m:
+                series, season_number = m.group(1), int(m.group(2))
+            else:
+                series = series_name
+
         title = strip_or_none(video_data.get('synopsis'))
         return {
             'id': video_id,
             'title': title,
             'description': video_data.get('description'),
-            'series': try_get(product_data, lambda x: x['series']['name']),
+            'series': series,
+            'season_number': season_number,
             'episode': title,
             'episode_number': int_or_none(video_data.get('number')),
             'duration': int_or_none(stream_data.get('duration')),
